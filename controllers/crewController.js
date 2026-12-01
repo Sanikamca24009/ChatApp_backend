@@ -10,6 +10,7 @@ import { sanitizeUserForViewer } from "../lib/privacyHelper.js";
 import { getBlockedUserIds, getBlockedByUserIds } from "../lib/blockHelper.js";
 import { buildVisibleMessageFilter, getChatSettings, getUserChatSettingsMap, findVisibleMessage, attachIsStarredToMessages } from "../lib/visibilityHelper.js";
 import { sendPushForMessage } from "../lib/pushService.js";
+import { normalizeSpecialPayload } from "./messageController.js";
 
 // Helper to determine member role and joinedAt for access boundaries
 export const getMemberRoleAndJoinedAt = (crew, userId) => {
@@ -474,6 +475,17 @@ export const formatCrewMessage = (msg, crew) => {
         duration: isDeleted ? null : (msg.duration || 0),
         waveform: isDeleted ? [] : (msg.waveform || []),
         playedBy: (msg.playedBy || []).map(id => id.toString()),
+        contactData: isDeleted ? null : (msg.contactData || null),
+        pollData: (!isDeleted && msg.pollData && Array.isArray(msg.pollData.options)) ? {
+            question: msg.pollData.question || "",
+            allowMultiple: Boolean(msg.pollData.allowMultiple),
+            options: msg.pollData.options.map(opt => ({
+                text: opt.text,
+                votes: (opt.votes || []).map(v => (v?._id ? v._id.toString() : v.toString()))
+            }))
+        } : null,
+        stickerEmoji: isDeleted ? null : (msg.stickerEmoji || null),
+        stickerUrl: isDeleted ? null : (msg.stickerUrl || null),
         isForwarded: Boolean(msg.isForwarded),
         isSystem: Boolean(msg.isSystem),
         isPinned: isDeleted ? false : Boolean(msg.isPinned),
@@ -821,7 +833,7 @@ export const validateAndExtractMentions = (crew, senderId, senderRole, text, raw
 export const sendCrewMessage = async (req, res) => {
     try {
         const { crewId } = req.params;
-        const { text, replyTo, clientMessageId } = req.body;
+        const { text, replyTo, clientMessageId, messageType, contactData, pollData, stickerEmoji, stickerUrl } = req.body;
         const senderId = req.user._id;
 
         if (!crewId || !mongoose.Types.ObjectId.isValid(crewId)) {
@@ -1034,6 +1046,98 @@ export const sendCrewMessage = async (req, res) => {
                 messages: createdMessages,
                 newMessage: createdMessages[0]
             });
+        }
+
+        // Special interactive message types: contact, poll, sticker
+        if (['contact', 'poll', 'sticker'].includes(messageType)) {
+            let special;
+            try {
+                special = normalizeSpecialPayload({ messageType, contactData, pollData, stickerEmoji, stickerUrl });
+            } catch (spErr) {
+                return res.status(spErr.statusCode || 400).json({ success: false, message: spErr.message });
+            }
+            if (special) {
+                const senderRole = role;
+                const newMessage = await Message.create({
+                    senderId,
+                    crewId,
+                    clientMessageId: clientMessageId || null,
+                    senderRole,
+                    text: special.text,
+                    messageType: special.messageType,
+                    contactData: special.contactData || null,
+                    pollData: special.pollData || null,
+                    stickerEmoji: special.stickerEmoji || null,
+                    stickerUrl: special.stickerUrl || null,
+                    replyTo: validReplyToId,
+                    status: "sent",
+                    seenBy: [senderId],
+                    readReceipts: [{ user: senderId, readAt: now }],
+                    deliveryReceipts: onlineDeliveryReceipts,
+                    mentions: [],
+                    isEveryoneMention: false,
+                    expiresAt
+                });
+
+                await Crew.findByIdAndUpdate(crewId, { updatedAt: new Date() });
+
+                const formattedMsg = {
+                    _id: newMessage._id.toString(),
+                    crewId: crewId.toString(),
+                    senderId: senderId.toString(),
+                    senderName: req.user.fullName || "Pirate",
+                    senderPic: req.user.profilePic || null,
+                    senderRole,
+                    text: special.text,
+                    messageType: special.messageType,
+                    contactData: special.contactData || null,
+                    pollData: special.pollData ? {
+                        question: special.pollData.question,
+                        allowMultiple: Boolean(special.pollData.allowMultiple),
+                        options: special.pollData.options.map(o => ({ text: o.text, votes: [] }))
+                    } : null,
+                    stickerEmoji: special.stickerEmoji || null,
+                    stickerUrl: special.stickerUrl || null,
+                    isForwarded: false,
+                    replyTo: populatedReplyTo,
+                    createdAt: newMessage.createdAt,
+                    status: "sent",
+                    seen: false,
+                    seenBy: [senderId.toString()],
+                    readReceipts: [{ user: senderId.toString(), readAt: now }],
+                    deliveryReceipts: onlineDeliveryReceipts.map(d => ({ user: d.user.toString(), deliveredAt: d.deliveredAt })),
+                    mentions: [],
+                    isEveryoneMention: false
+                };
+
+                io.to(`crew_${crewId}`).emit("newCrewMessage", formattedMsg);
+                crew.members.forEach(member => {
+                    const mId = (member.user?._id || member.user)?.toString();
+                    if (mId && mId !== senderId.toString()) {
+                        emitToUser(mId, "newCrewMessage", formattedMsg);
+                    }
+                });
+                if (crew.captain) {
+                    const capId = (crew.captain?._id || crew.captain)?.toString();
+                    if (capId && capId !== senderId.toString()) {
+                        emitToUser(capId, "newCrewMessage", formattedMsg);
+                    }
+                }
+
+                sendPushForMessage({
+                    message: formattedMsg,
+                    sender: req.user,
+                    chatType: "crew",
+                    chatId: crewId.toString(),
+                    crew
+                }).catch((err) => console.error("[sendPushForMessage crew special]", err.message));
+
+                return res.json({
+                    success: true,
+                    messages: [formattedMsg],
+                    newMessage: formattedMsg
+                });
+            }
         }
 
         // Standard text message

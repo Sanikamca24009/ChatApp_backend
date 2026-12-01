@@ -31,7 +31,8 @@ import {
     getAllChatSettingsController,
     updateChatActionController,
     verifyChatPinController,
-    markAllMessagesAsRead
+    markAllMessagesAsRead,
+    votePoll
 } from '../controllers/messageController.js';
 
 const messageRouter = express.Router();
@@ -107,6 +108,7 @@ messageRouter.post("/delete/:id", protectRouter, deleteMessage);
 messageRouter.post("/react/:id", protectRouter, reactToMessage);
 messageRouter.post("/:id/react", protectRouter, reactToMessage);
 messageRouter.post("/:id/play", protectRouter, markAudioPlayed);
+messageRouter.post("/:id/vote", protectRouter, votePoll);
 messageRouter.get("/around/:messageId", protectRouter, getMessagesAround);
 messageRouter.get("/search", protectRouter, searchLimiter, searchGlobal);
 messageRouter.get("/search/:chatId", protectRouter, searchLimiter, searchInChat);

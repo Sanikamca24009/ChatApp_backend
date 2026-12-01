@@ -190,6 +190,16 @@ export const format1to1Message = (msg) => {
         m.isPinned = Boolean(m.isPinned);
         m.pinnedBy = m.pinnedBy ? (m.pinnedBy._id ? m.pinnedBy._id.toString() : m.pinnedBy.toString()) : null;
         m.pinnedAt = m.pinnedAt || null;
+        if (m.pollData && Array.isArray(m.pollData.options)) {
+            m.pollData = {
+                question: m.pollData.question || "",
+                allowMultiple: Boolean(m.pollData.allowMultiple),
+                options: m.pollData.options.map(opt => ({
+                    text: opt.text,
+                    votes: (opt.votes || []).map(v => (v?._id ? v._id.toString() : v.toString()))
+                }))
+            };
+        }
     }
     if (m.replyTo) {
         const isQuoteExpired = Boolean(m.replyTo.expiresAt && new Date(m.replyTo.expiresAt) <= new Date()) || m.replyTo.text === "This message disappeared";
@@ -506,10 +516,76 @@ export const markMessageAsSeen = async (req, res) =>{
     }
 }
 
-// Send message to selected user (supports text, direct Cloudinary media batch up to 10 files, and legacy image)
+export const normalizeSpecialPayload = ({ messageType, contactData, pollData, stickerEmoji, stickerUrl }) => {
+    if (messageType === 'contact' && contactData) {
+        const fullName = typeof contactData.fullName === 'string' ? contactData.fullName.trim().slice(0, 80) : '';
+        if (!fullName) {
+            const err = new Error('Contact name is required');
+            err.statusCode = 400;
+            throw err;
+        }
+        return {
+            messageType: 'contact',
+            text: `👤 Contact: ${fullName}`,
+            contactData: {
+                userId: contactData.userId ? String(contactData.userId) : null,
+                fullName,
+                profilePic: typeof contactData.profilePic === 'string' ? contactData.profilePic : null,
+                bio: typeof contactData.bio === 'string' ? contactData.bio.trim().slice(0, 160) : ''
+            }
+        };
+    }
+
+    if (messageType === 'poll' && pollData) {
+        const question = typeof pollData.question === 'string' ? pollData.question.trim().slice(0, 200) : '';
+        const rawOptions = Array.isArray(pollData.options) ? pollData.options : [];
+        const options = rawOptions
+            .map(o => (typeof o === 'string' ? o : o?.text || '').trim().slice(0, 80))
+            .filter(Boolean);
+        if (!question) {
+            const err = new Error('Poll question is required');
+            err.statusCode = 400;
+            throw err;
+        }
+        if (options.length < 2 || options.length > 6) {
+            const err = new Error('Poll must have 2 to 6 options');
+            err.statusCode = 400;
+            throw err;
+        }
+        return {
+            messageType: 'poll',
+            text: `📊 Poll: ${question}`,
+            pollData: {
+                question,
+                allowMultiple: Boolean(pollData.allowMultiple),
+                options: options.map(optText => ({ text: optText, votes: [] }))
+            }
+        };
+    }
+
+    if (messageType === 'sticker') {
+        const emoji = typeof stickerEmoji === 'string' ? stickerEmoji.trim().slice(0, 16) : null;
+        const url = typeof stickerUrl === 'string' ? stickerUrl.trim() : null;
+        if (!emoji && !url) {
+            const err = new Error('Sticker content is required');
+            err.statusCode = 400;
+            throw err;
+        }
+        return {
+            messageType: 'sticker',
+            text: emoji || '✨ Sticker',
+            stickerEmoji: emoji || null,
+            stickerUrl: url || null
+        };
+    }
+
+    return null;
+};
+
+// Send message to selected user (supports text, direct Cloudinary media batch up to 10 files, contact, poll, sticker, and legacy image)
 export const sendMessage = async (req, res) => {
     try {
-        const { image, text, replyTo, media, clientMessageId } = req.body;
+        const { image, text, replyTo, media, clientMessageId, messageType, contactData, pollData, stickerEmoji, stickerUrl } = req.body;
         const receiverId = req.params.id;
         const senderId = req.user._id;
 
@@ -666,6 +742,62 @@ export const sendMessage = async (req, res) => {
                 messages: createdMessages,
                 newMessage: createdMessages[0]
             });
+        }
+
+        // Special interactive message types: contact, poll, sticker
+        if (['contact', 'poll', 'sticker'].includes(messageType)) {
+            let special;
+            try {
+                special = normalizeSpecialPayload({ messageType, contactData, pollData, stickerEmoji, stickerUrl });
+            } catch (spErr) {
+                return res.status(spErr.statusCode || 400).json({ success: false, message: spErr.message });
+            }
+            if (special) {
+                const isOnline = isSilentlyBlocked ? false : isUserOnline(receiverId);
+                const now = new Date();
+                const newMessage = await Message.create({
+                    senderId,
+                    receiverId,
+                    clientMessageId: clientMessageId || null,
+                    text: special.text,
+                    messageType: special.messageType,
+                    contactData: special.contactData || null,
+                    pollData: special.pollData || null,
+                    stickerEmoji: special.stickerEmoji || null,
+                    stickerUrl: special.stickerUrl || null,
+                    replyTo: validReplyToId,
+                    status: isOnline ? "delivered" : "sent",
+                    deliveredAt: isOnline ? now : null,
+                    seen: false,
+                    isBlockedDelivery: isSilentlyBlocked,
+                    mentions: [],
+                    isEveryoneMention: false,
+                    expiresAt
+                });
+
+                const formattedMsg = format1to1Message({
+                    ...newMessage.toObject(),
+                    replyTo: populatedReplyTo,
+                    statusReply: null
+                });
+
+                if (isOnline && !isSilentlyBlocked) {
+                    emitToUser(receiverId, "newMessage", formattedMsg);
+                }
+
+                sendPushForMessage({
+                    message: formattedMsg,
+                    sender: req.user,
+                    chatType: "direct",
+                    chatId: senderId.toString()
+                }).catch((err) => console.error("[sendPushForMessage special]", err.message));
+
+                return res.json({
+                    success: true,
+                    newMessage: formattedMsg,
+                    messages: [formattedMsg]
+                });
+            }
         }
 
         // Standard text message (legacy base64 image path removed)
@@ -3258,6 +3390,98 @@ export const markAllMessagesAsRead = async (req, res) => {
         return res.json({ success: true, message: "All chats marked as read" });
     } catch (error) {
         console.error("markAllMessagesAsRead error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// POST /api/messages/:id/vote — Toggle user's vote on a poll message
+export const votePoll = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { optionIndex } = req.body;
+        const myId = req.user._id;
+        const myIdStr = myId.toString();
+
+        if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Valid poll message ID is required" });
+        }
+
+        const msg = await Message.findById(id);
+        if (!msg || msg.isDeletedForAll) {
+            return res.status(404).json({ success: false, message: "Poll message not found" });
+        }
+        if (msg.messageType !== "poll" || !msg.pollData || !Array.isArray(msg.pollData.options)) {
+            return res.status(400).json({ success: false, message: "Message is not an active poll" });
+        }
+
+        const idx = Number(optionIndex);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= msg.pollData.options.length) {
+            return res.status(400).json({ success: false, message: "Valid option index is required" });
+        }
+
+        if (msg.crewId) {
+            const crew = await Crew.findById(msg.crewId);
+            if (!crew) return res.status(404).json({ success: false, message: "Crew not found" });
+            const isCap = (crew.captain?._id || crew.captain)?.toString() === myIdStr;
+            const isMem = (crew.members || []).some(m => (m.user?._id || m.user)?.toString() === myIdStr);
+            if (!isCap && !isMem) {
+                return res.status(403).json({ success: false, message: "Forbidden" });
+            }
+        } else {
+            const sId = msg.senderId?.toString();
+            const rId = msg.receiverId?.toString();
+            if (sId !== myIdStr && rId !== myIdStr) {
+                return res.status(403).json({ success: false, message: "Forbidden" });
+            }
+        }
+
+        const currentOption = msg.pollData.options[idx];
+        const alreadyVoted = (currentOption.votes || []).some(v => v.toString() === myIdStr);
+
+        if (!msg.pollData.allowMultiple) {
+            msg.pollData.options.forEach((opt) => {
+                opt.votes = (opt.votes || []).filter(v => v.toString() !== myIdStr);
+            });
+            if (!alreadyVoted) {
+                currentOption.votes.push(myId);
+            }
+        } else {
+            if (alreadyVoted) {
+                currentOption.votes = currentOption.votes.filter(v => v.toString() !== myIdStr);
+            } else {
+                currentOption.votes.push(myId);
+            }
+        }
+
+        msg.markModified("pollData");
+        await msg.save();
+
+        const formattedPoll = {
+            question: msg.pollData.question,
+            allowMultiple: Boolean(msg.pollData.allowMultiple),
+            options: msg.pollData.options.map(opt => ({
+                text: opt.text,
+                votes: (opt.votes || []).map(v => v.toString())
+            }))
+        };
+
+        const payload = {
+            messageId: msg._id.toString(),
+            pollData: formattedPoll
+        };
+
+        if (msg.crewId) {
+            io.to(`crew_${msg.crewId.toString()}`).emit("pollUpdated", payload);
+        } else {
+            emitToUser(msg.senderId.toString(), "pollUpdated", payload);
+            if (msg.receiverId && msg.receiverId.toString() !== msg.senderId.toString()) {
+                emitToUser(msg.receiverId.toString(), "pollUpdated", payload);
+            }
+        }
+
+        return res.json({ success: true, ...payload });
+    } catch (error) {
+        console.error("votePoll error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };

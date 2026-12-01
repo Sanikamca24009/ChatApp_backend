@@ -9,7 +9,7 @@ const messageSchema = new mongoose.Schema({
     image: {type: String},
     messageType: {
         type: String,
-        enum: ["text", "image", "video", "document", "audio"],
+        enum: ["text", "image", "video", "document", "audio", "contact", "poll", "sticker"],
         default: "text"
     },
     mediaUrl: { type: String, default: null },
@@ -20,6 +20,31 @@ const messageSchema = new mongoose.Schema({
     duration: { type: Number, default: 0 },
     waveform: { type: [Number], default: [] },
     playedBy: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    contactData: {
+        type: {
+            userId: { type: String, default: null },
+            fullName: { type: String, default: "" },
+            profilePic: { type: String, default: null },
+            bio: { type: String, default: "" }
+        },
+        default: null
+    },
+    pollData: {
+        type: {
+            question: { type: String, default: "" },
+            allowMultiple: { type: Boolean, default: false },
+            options: [
+                {
+                    _id: false,
+                    text: { type: String, required: true },
+                    votes: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }]
+                }
+            ]
+        },
+        default: null
+    },
+    stickerEmoji: { type: String, default: null },
+    stickerUrl: { type: String, default: null },
     status: {type: String, enum: ["sent", "delivered", "seen"], default: "sent"},
     isBlockedDelivery: { type: Boolean, default: false },
     deliveredAt: { type: Date, default: null },
