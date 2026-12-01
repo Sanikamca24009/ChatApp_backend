@@ -850,11 +850,12 @@ process.on("uncaughtException", (error) => {
 const isMainScript = process.argv[1] && (process.argv[1].endsWith('server.js') || process.argv[1].endsWith('server'));
 
 if (isMainScript) {
-    await connectDB();
-
+    // Start HTTP server immediately so /health probes succeed during cold start while MongoDB connects
     if (config.NODE_ENV !== "production" || !process.env.VERCEL) {
         server.listen(config.PORT, () => console.log(`Server is running on PORT: ${config.PORT}`));
     }
+
+    await connectDB();
 }
 
 export default server;
