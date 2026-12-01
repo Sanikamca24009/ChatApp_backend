@@ -38,6 +38,34 @@ const chatSettingsSchema = new mongoose.Schema({
         type: Date,
         default: null
     },
+    isArchived: {
+        type: Boolean,
+        default: false
+    },
+    archivedAt: {
+        type: Date,
+        default: null
+    },
+    isPinned: {
+        type: Boolean,
+        default: false
+    },
+    pinnedAt: {
+        type: Date,
+        default: null
+    },
+    isFavourite: {
+        type: Boolean,
+        default: false
+    },
+    markedUnread: {
+        type: Boolean,
+        default: false
+    },
+    lockPinHash: {
+        type: String,
+        default: null
+    },
     mutedUntil: {
         type: Date,
         default: null,

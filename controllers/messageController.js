@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
 import { isProduction } from "../config.js";
 import Message from "../models/Message.js";
 import User from "../models/User.js";
@@ -30,6 +31,7 @@ import {
     isChatHiddenForUser,
     getChatSettings,
     getUserChatSettingsMap,
+    createUnlockToken,
     verifyUnlockToken,
     getDirectPairKey,
     getDisappearingSetting,
@@ -103,7 +105,7 @@ export const getUserForSidebar = async (req, res)=>{
                     unreadFilter
                 ]
             });
-            unseenMessages[uIdStr] = unseenCount;
+            unseenMessages[uIdStr] = unseenCount > 0 ? unseenCount : (userSetting?.markedUnread ? 1 : 0);
 
             // 2. Base conversation filter to check if any message exists (including deletedForAll tombstones)
             const baseConvFilter = buildVisibleMessageFilter(
@@ -175,6 +177,9 @@ export const format1to1Message = (msg) => {
         m.duration = null;
         m.waveform = [];
         m.messageType = "text";
+        m.isPinned = false;
+        m.pinnedBy = null;
+        m.pinnedAt = null;
     } else {
         m.messageType = m.messageType || (m.image ? "image" : "text");
         m.mediaUrl = m.mediaUrl || m.image || null;
@@ -182,6 +187,9 @@ export const format1to1Message = (msg) => {
         m.duration = m.duration || 0;
         m.waveform = m.waveform || [];
         m.playedBy = (m.playedBy || []).map(id => id.toString());
+        m.isPinned = Boolean(m.isPinned);
+        m.pinnedBy = m.pinnedBy ? (m.pinnedBy._id ? m.pinnedBy._id.toString() : m.pinnedBy.toString()) : null;
+        m.pinnedAt = m.pinnedAt || null;
     }
     if (m.replyTo) {
         const isQuoteExpired = Boolean(m.replyTo.expiresAt && new Date(m.replyTo.expiresAt) <= new Date()) || m.replyTo.text === "This message disappeared";
@@ -1200,6 +1208,9 @@ export const deleteMessage = async (req, res) => {
             msg.reactions = [];
             msg.mentions = [];
             msg.isEveryoneMention = false;
+            msg.isPinned = false;
+            msg.pinnedBy = null;
+            msg.pinnedAt = null;
             await msg.save();
             await StarredMessage.deleteMany({ messageId: id });
 
@@ -2770,6 +2781,483 @@ export const updateMuteSettingController = async (req, res) => {
         });
     } catch (error) {
         console.error("updateMuteSettingController error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+/**
+ * Pin a message in a direct or crew conversation (shared across participants, max 5 per chat)
+ * POST /api/messages/:id/pin
+ */
+export const pinMessage = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const myId = req.user._id;
+
+        if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Valid message ID is required" });
+        }
+
+        const unlockToken = req.headers['x-chat-lock-token'] || req.headers['unlock-token'] || req.query.unlockToken;
+        const msg = await findVisibleMessage(id, myId, unlockToken);
+        if (!msg) {
+            return res.status(404).json({ success: false, message: "Message not found" });
+        }
+
+        if (msg.isSystem || msg.isDeletedForAll) {
+            return res.status(400).json({ success: false, message: "Cannot pin system or deleted messages" });
+        }
+
+        let crew = null;
+        if (msg.crewId) {
+            crew = await Crew.findById(msg.crewId);
+            if (!crew) {
+                return res.status(404).json({ success: false, message: "Crew not found" });
+            }
+        } else {
+            const otherUserId = msg.senderId.toString() === myId.toString() ? msg.receiverId : msg.senderId;
+            if (await isBlockedEitherWay(myId, otherUserId)) {
+                return res.status(403).json({ success: false, message: "Cannot pin message in a blocked conversation" });
+            }
+        }
+
+        // Limit pinned messages per conversation to 5 (unpin oldest if limit exceeded)
+        if (!msg.isPinned) {
+            const chatScopeFilter = msg.crewId
+                ? { crewId: msg.crewId, isPinned: true, isDeletedForAll: { $ne: true } }
+                : {
+                    $or: [
+                        { senderId: msg.senderId, receiverId: msg.receiverId },
+                        { senderId: msg.receiverId, receiverId: msg.senderId }
+                    ],
+                    crewId: { $in: [null, undefined] },
+                    isPinned: true,
+                    isDeletedForAll: { $ne: true }
+                };
+
+            const existingPinned = await Message.find(chatScopeFilter).sort({ pinnedAt: 1, createdAt: 1 });
+            if (existingPinned.length >= 5) {
+                const toUnpin = existingPinned.slice(0, existingPinned.length - 4);
+                const unpinIds = toUnpin.map(m => m._id);
+                await Message.updateMany(
+                    { _id: { $in: unpinIds } },
+                    { isPinned: false, pinnedBy: null, pinnedAt: null }
+                );
+            }
+        }
+
+        msg.isPinned = true;
+        msg.pinnedBy = myId;
+        msg.pinnedAt = new Date();
+        await msg.save();
+
+        await msg.populate("senderId", "fullName profilePic");
+        await msg.populate("pinnedBy", "fullName");
+        await msg.populate("reactions.userId", "_id fullName profilePic");
+
+        const formattedMsg = crew ? formatCrewMessage(msg, crew) : format1to1Message(msg);
+        formattedMsg.pinnedByName = req.user.fullName;
+
+        const senderIdStr = msg.senderId?._id ? msg.senderId._id.toString() : msg.senderId?.toString();
+        const receiverIdStr = msg.receiverId ? msg.receiverId.toString() : null;
+        const crewIdStr = msg.crewId ? msg.crewId.toString() : null;
+
+        const payload = {
+            messageId: msg._id.toString(),
+            isPinned: true,
+            pinnedBy: myId.toString(),
+            pinnedByName: req.user.fullName,
+            pinnedAt: msg.pinnedAt,
+            crewId: crewIdStr,
+            senderId: senderIdStr,
+            receiverId: receiverIdStr,
+            pinnedMessage: formattedMsg
+        };
+
+        if (crewIdStr) {
+            io.to(`crew_${crewIdStr}`).emit("messagePinUpdated", payload);
+        } else {
+            if (receiverIdStr) emitToUser(receiverIdStr, "messagePinUpdated", payload);
+            if (senderIdStr) emitToUser(senderIdStr, "messagePinUpdated", payload);
+        }
+
+        return res.json({
+            success: true,
+            message: "Message pinned",
+            isPinned: true,
+            messageId: msg._id.toString(),
+            pinnedMessage: formattedMsg
+        });
+    } catch (error) {
+        console.error("pinMessage error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+/**
+ * Unpin a message in a direct or crew conversation
+ * POST /api/messages/:id/unpin or DELETE /api/messages/:id/pin
+ */
+export const unpinMessage = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const myId = req.user._id;
+
+        if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Valid message ID is required" });
+        }
+
+        const unlockToken = req.headers['x-chat-lock-token'] || req.headers['unlock-token'] || req.query.unlockToken;
+        const msg = await findVisibleMessage(id, myId, unlockToken);
+        if (!msg) {
+            return res.status(404).json({ success: false, message: "Message not found" });
+        }
+
+        if (!msg.crewId) {
+            const otherUserId = msg.senderId.toString() === myId.toString() ? msg.receiverId : msg.senderId;
+            if (await isBlockedEitherWay(myId, otherUserId)) {
+                return res.status(403).json({ success: false, message: "Cannot unpin message in a blocked conversation" });
+            }
+        }
+
+        msg.isPinned = false;
+        msg.pinnedBy = null;
+        msg.pinnedAt = null;
+        await msg.save();
+
+        const senderIdStr = msg.senderId?._id ? msg.senderId._id.toString() : msg.senderId?.toString();
+        const receiverIdStr = msg.receiverId ? msg.receiverId.toString() : null;
+        const crewIdStr = msg.crewId ? msg.crewId.toString() : null;
+
+        const payload = {
+            messageId: msg._id.toString(),
+            isPinned: false,
+            pinnedBy: null,
+            pinnedByName: null,
+            pinnedAt: null,
+            crewId: crewIdStr,
+            senderId: senderIdStr,
+            receiverId: receiverIdStr,
+            pinnedMessage: null
+        };
+
+        if (crewIdStr) {
+            io.to(`crew_${crewIdStr}`).emit("messagePinUpdated", payload);
+        } else {
+            if (receiverIdStr) emitToUser(receiverIdStr, "messagePinUpdated", payload);
+            if (senderIdStr) emitToUser(senderIdStr, "messagePinUpdated", payload);
+        }
+
+        return res.json({
+            success: true,
+            message: "Message unpinned",
+            isPinned: false,
+            messageId: msg._id.toString()
+        });
+    } catch (error) {
+        console.error("unpinMessage error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+/**
+ * Get active pinned messages for a direct or crew conversation
+ * GET /api/messages/pinned/:chatId
+ */
+export const getPinnedMessages = async (req, res) => {
+    try {
+        const { chatId } = req.params;
+        const myId = req.user._id;
+
+        if (!chatId || !mongoose.Types.ObjectId.isValid(chatId)) {
+            return res.status(400).json({ success: false, message: "Valid chat ID is required" });
+        }
+
+        const chatSettings = await getChatSettings(myId, chatId);
+        const clearedAt = chatSettings?.clearedAt || null;
+
+        let visibleFilter;
+        const crew = await Crew.findById(chatId);
+        if (crew) {
+            const { isMember, joinedAt } = getMemberRoleAndJoinedAt(crew, myId);
+            if (!isMember) {
+                return res.status(403).json({ success: false, message: "Forbidden: You are not a member of this crew" });
+            }
+            visibleFilter = buildVisibleMessageFilter(
+                myId,
+                { crewId: chatId, chatType: 'crew', joinedAt, clearedAt },
+                { excludeDeletedForAll: true }
+            );
+        } else {
+            const otherUser = await User.findById(chatId).select('_id');
+            if (!otherUser) {
+                return res.status(404).json({ success: false, message: "Conversation not found" });
+            }
+            visibleFilter = buildVisibleMessageFilter(
+                myId,
+                { otherUserId: chatId, chatType: 'direct', clearedAt },
+                { excludeDeletedForAll: true }
+            );
+        }
+
+        const rawPinned = await Message.find({
+            $and: [visibleFilter, { isPinned: true }]
+        })
+            .populate("senderId", "fullName profilePic")
+            .populate("pinnedBy", "fullName")
+            .populate("reactions.userId", "_id fullName profilePic")
+            .sort({ pinnedAt: -1, createdAt: -1 })
+            .limit(5);
+
+        const pinnedMessages = rawPinned.map((m) => {
+            const formatted = crew ? formatCrewMessage(m, crew) : format1to1Message(m);
+            formatted.pinnedByName = m.pinnedBy?.fullName || null;
+            return formatted;
+        });
+
+        return res.json({
+            success: true,
+            chatId: chatId.toString(),
+            pinnedMessages,
+            serverTime: Date.now()
+        });
+    } catch (error) {
+        console.error("getPinnedMessages error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// Format a ChatSettings doc cleanly for client state
+const formatChatSettingsEntry = (s) => ({
+    chatId: s.chatId.toString(),
+    chatType: s.chatType || 'direct',
+    isArchived: Boolean(s.isArchived),
+    archivedAt: s.archivedAt || null,
+    isPinned: Boolean(s.isPinned),
+    pinnedAt: s.pinnedAt || null,
+    isFavourite: Boolean(s.isFavourite),
+    isLocked: Boolean(s.isLocked),
+    lockedAt: s.lockedAt || null,
+    markedUnread: Boolean(s.markedUnread),
+    clearedAt: s.clearedAt || null,
+    mutedUntil: s.mutedUntil || null,
+    isMuted: isMuted(s)
+});
+
+/**
+ * GET /api/messages/settings/chat
+ * Returns all per-chat settings (archive, pin, favourite, lock, mute, unread, cleared) for current user
+ */
+export const getAllChatSettingsController = async (req, res) => {
+    try {
+        const myId = req.user._id;
+        const docs = await ChatSettings.find({ userId: myId });
+        const settings = {};
+        for (const doc of docs) {
+            settings[doc.chatId.toString()] = formatChatSettingsEntry(doc);
+        }
+        return res.json({ success: true, settings });
+    } catch (error) {
+        console.error("getAllChatSettingsController error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+/**
+ * PUT /api/messages/settings/chat/:chatId
+ * Performs chat-level actions: archive, unarchive, pin, unpin, favourite, unfavourite,
+ * mark_unread, mark_read, clear, lock, unlock_remove
+ */
+export const updateChatActionController = async (req, res) => {
+    try {
+        const myId = req.user._id;
+        const { chatId } = req.params;
+        const { action, pin } = req.body || {};
+
+        if (!chatId || !mongoose.Types.ObjectId.isValid(chatId)) {
+            return res.status(400).json({ success: false, message: "Valid chat ID is required" });
+        }
+
+        const ALLOWED_ACTIONS = [
+            'archive', 'unarchive',
+            'pin', 'unpin',
+            'favourite', 'unfavourite',
+            'mark_unread', 'mark_read',
+            'clear',
+            'lock', 'unlock_remove'
+        ];
+        if (!action || !ALLOWED_ACTIONS.includes(action)) {
+            return res.status(400).json({ success: false, message: "Invalid chat action" });
+        }
+
+        // Verify target chat exists and user has access
+        let chatType = "direct";
+        const crew = await Crew.findById(chatId);
+        if (crew) {
+            const { isMember } = getMemberRoleAndJoinedAt(crew, myId);
+            if (!isMember) {
+                return res.status(403).json({ success: false, message: "Forbidden: You are not a member of this crew" });
+            }
+            chatType = "crew";
+        } else {
+            const recipient = await User.findById(chatId).select('_id');
+            if (!recipient) {
+                return res.status(404).json({ success: false, message: "Conversation not found" });
+            }
+        }
+
+        const existing = await ChatSettings.findOne({ userId: myId, chatId });
+        const updateFields = { userId: myId, chatId, chatType };
+
+        if (action === 'archive') {
+            updateFields.isArchived = true;
+            updateFields.archivedAt = new Date();
+        } else if (action === 'unarchive') {
+            updateFields.isArchived = false;
+            updateFields.archivedAt = null;
+        } else if (action === 'pin') {
+            updateFields.isPinned = true;
+            updateFields.pinnedAt = new Date();
+        } else if (action === 'unpin') {
+            updateFields.isPinned = false;
+            updateFields.pinnedAt = null;
+        } else if (action === 'favourite') {
+            updateFields.isFavourite = true;
+        } else if (action === 'unfavourite') {
+            updateFields.isFavourite = false;
+        } else if (action === 'mark_unread') {
+            updateFields.markedUnread = true;
+        } else if (action === 'mark_read') {
+            updateFields.markedUnread = false;
+        } else if (action === 'clear') {
+            updateFields.clearedAt = new Date();
+            updateFields.markedUnread = false;
+        } else if (action === 'lock') {
+            if (!pin || typeof pin !== 'string' || !/^\d{4}$/.test(pin.trim())) {
+                return res.status(400).json({ success: false, message: "A 4-digit numeric PIN is required to lock this chat" });
+            }
+            const salt = await bcrypt.genSalt(10);
+            updateFields.lockPinHash = await bcrypt.hash(pin.trim(), salt);
+            updateFields.isLocked = true;
+            updateFields.lockedAt = new Date();
+        } else if (action === 'unlock_remove') {
+            if (existing?.isLocked && existing?.lockPinHash) {
+                if (!pin || typeof pin !== 'string') {
+                    return res.status(400).json({ success: false, message: "Enter your 4-digit PIN to unlock this chat" });
+                }
+                const matches = await bcrypt.compare(pin.trim(), existing.lockPinHash);
+                if (!matches) {
+                    return res.status(401).json({ success: false, message: "Incorrect PIN" });
+                }
+            }
+            updateFields.isLocked = false;
+            updateFields.lockedAt = null;
+            updateFields.lockPinHash = null;
+        }
+
+        const updated = await ChatSettings.findOneAndUpdate(
+            { userId: myId, chatId },
+            updateFields,
+            { upsert: true, new: true, setDefaultsOnInsert: true }
+        );
+
+        return res.json({
+            success: true,
+            action,
+            settings: formatChatSettingsEntry(updated)
+        });
+    } catch (error) {
+        console.error("updateChatActionController error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+/**
+ * POST /api/messages/settings/chat/:chatId/verify-pin
+ * Verifies the 4-digit PIN for a locked chat and issues a short-lived unlock token
+ */
+export const verifyChatPinController = async (req, res) => {
+    try {
+        const myId = req.user._id;
+        const { chatId } = req.params;
+        const { pin } = req.body || {};
+
+        if (!chatId || !mongoose.Types.ObjectId.isValid(chatId)) {
+            return res.status(400).json({ success: false, message: "Valid chat ID is required" });
+        }
+
+        const settings = await ChatSettings.findOne({ userId: myId, chatId });
+        if (!settings || !settings.isLocked) {
+            return res.json({
+                success: true,
+                unlockToken: createUnlockToken(myId, chatId, '1h')
+            });
+        }
+
+        if (!pin || typeof pin !== 'string') {
+            return res.status(400).json({ success: false, message: "PIN is required" });
+        }
+
+        if (settings.lockPinHash) {
+            const valid = await bcrypt.compare(pin.trim(), settings.lockPinHash);
+            if (!valid) {
+                return res.status(401).json({ success: false, message: "Incorrect PIN" });
+            }
+        }
+
+        const unlockToken = createUnlockToken(myId, chatId, '1h');
+        return res.json({ success: true, unlockToken });
+    } catch (error) {
+        console.error("verifyChatPinController error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// POST /api/messages/mark-all-read
+export const markAllMessagesAsRead = async (req, res) => {
+    try {
+        const myId = req.user._id;
+        const now = new Date();
+
+        // 1. Clear 1-to-1 unseen messages received by me
+        await Message.updateMany(
+            {
+                receiverId: myId,
+                seen: false,
+                isBlockedDelivery: { $ne: true },
+                deletedFor: { $ne: myId },
+                isDeletedForAll: { $ne: true }
+            },
+            {
+                $set: { seen: true, seenAt: now, status: "seen" }
+            }
+        );
+
+        // 2. Clear crew unseen messages for crews the user belongs to
+        const userCrews = await Crew.find({ "members.user": myId }).select("_id").lean();
+        if (userCrews.length > 0) {
+            const crewIds = userCrews.map(c => c._id);
+            await Message.updateMany(
+                {
+                    crewId: { $in: crewIds },
+                    seenBy: { $ne: myId },
+                    isDeletedForAll: { $ne: true }
+                },
+                {
+                    $addToSet: { seenBy: myId }
+                }
+            );
+        }
+
+        // 3. Clear any manual markedUnread flags in ChatSettings
+        await ChatSettings.updateMany(
+            { userId: myId, markedUnread: true },
+            { $set: { markedUnread: false } }
+        );
+
+        return res.json({ success: true, message: "All chats marked as read" });
+    } catch (error) {
+        console.error("markAllMessagesAsRead error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };

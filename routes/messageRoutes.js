@@ -21,10 +21,17 @@ import {
     starMessage,
     unstarMessage,
     getStarredMessages,
+    pinMessage,
+    unpinMessage,
+    getPinnedMessages,
     getDisappearingSettingController,
     updateDisappearingSettingController,
     getMuteSettingController,
-    updateMuteSettingController
+    updateMuteSettingController,
+    getAllChatSettingsController,
+    updateChatActionController,
+    verifyChatPinController,
+    markAllMessagesAsRead
 } from '../controllers/messageController.js';
 
 const messageRouter = express.Router();
@@ -90,6 +97,7 @@ const mediaSignatureLimiter = rateLimit({
 });
 
 messageRouter.get("/users", protectRouter, getUserForSidebar);
+messageRouter.post("/mark-all-read", protectRouter, markAllMessagesAsRead);
 messageRouter.get("/info/:id", protectRouter, getMessageInfo);
 messageRouter.post("/media-signature", protectRouter, mediaSignatureLimiter, getMediaSignature);
 messageRouter.get("/media/:chatId", protectRouter, getSharedMedia);
@@ -110,9 +118,20 @@ messageRouter.post("/:id/star", protectRouter, starLimiter, starMessage);
 messageRouter.post("/:id/unstar", protectRouter, starLimiter, unstarMessage);
 messageRouter.delete("/:id/star", protectRouter, starLimiter, unstarMessage);
 
+// Pinned messages endpoints (MUST be defined before /:id)
+messageRouter.get("/pinned/:chatId", protectRouter, getPinnedMessages);
+messageRouter.post("/:id/pin", protectRouter, starLimiter, pinMessage);
+messageRouter.post("/:id/unpin", protectRouter, starLimiter, unpinMessage);
+messageRouter.delete("/:id/pin", protectRouter, starLimiter, unpinMessage);
+
 // Disappearing settings endpoints (MUST be defined before /:id)
 messageRouter.get("/settings/disappearing/:chatId", protectRouter, getDisappearingSettingController);
 messageRouter.put("/settings/disappearing/:chatId", protectRouter, updateDisappearingSettingController);
+
+// Chat settings endpoints (archive, pin chat, lock, favourite, unread, clear) (MUST be defined before /:id)
+messageRouter.get("/settings/chat", protectRouter, getAllChatSettingsController);
+messageRouter.put("/settings/chat/:chatId", protectRouter, updateChatActionController);
+messageRouter.post("/settings/chat/:chatId/verify-pin", protectRouter, verifyChatPinController);
 
 // Mute settings endpoints (MUST be defined before /:id)
 messageRouter.get("/settings/mute/:chatId", protectRouter, getMuteSettingController);
